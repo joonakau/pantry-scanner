@@ -1,0 +1,450 @@
+import React, { useState, useEffect, useCallback } from 'react';
+import {
+  StyleSheet,
+  Text,
+  View,
+  TextInput,
+  TouchableOpacity,
+  ScrollView,
+  ActivityIndicator,
+} from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
+import { supabase } from '../../lib/supabase';
+import { usePantryScanner } from '../../hooks/usePantryScanner';
+import { Colors } from '../../theme/colors';
+
+const IRREGULAR_FINNISH_FORMS: Record<string, string> = {
+  sokeria: 'sokeri',
+  sokeriin: 'sokeri',
+  sokerin: 'sokeri',
+  sokerilla: 'sokeri',
+  sokerista: 'sokeri',
+  kananmunaa: 'kananmuna',
+  kananmunia: 'kananmuna',
+  kananmunan: 'kananmuna',
+  kananmunat: 'kananmuna',
+  kananmunasta: 'kananmuna',
+  maitoa: 'maito',
+  maidon: 'maito',
+  maitoon: 'maito',
+  maidosta: 'maito',
+  juustoa: 'juusto',
+  juuston: 'juusto',
+  juustoon: 'juusto',
+  juustosta: 'juusto',
+  perunaa: 'peruna',
+  perunoita: 'peruna',
+  perunan: 'peruna',
+  perunat: 'peruna',
+  tomaattia: 'tomaatti',
+  tomaatteja: 'tomaatti',
+  tomaatin: 'tomaatti',
+  tomaatit: 'tomaatti',
+  sipulia: 'sipuli',
+  sipuleita: 'sipuli',
+  sipulin: 'sipuli',
+  sipulit: 'sipuli',
+  riisiä: 'riisi',
+  riisin: 'riisi',
+  riisiin: 'riisi',
+  voita: 'voi',
+  voin: 'voi',
+  voihin: 'voi',
+  kermaa: 'kerma',
+  kerman: 'kerma',
+  kermaan: 'kerma',
+  suolaa: 'suola',
+  suolan: 'suola',
+  pippuria: 'pippuri',
+  pippurin: 'pippuri',
+  vehnäjauhoa: 'vehnäjauho',
+  vehnäjauhon: 'vehnäjauho',
+  kauraa: 'kaura',
+  kauran: 'kaura',
+  kaurajuomaa: 'kaurajuoma',
+  kaurajuoman: 'kaurajuoma',
+  raejuustoa: 'raejuusto',
+  raejuuston: 'raejuusto',
+};
+
+const CASE_SUFFIXES = [
+  'ssa', 'ssä', 'sta', 'stä', 'lla', 'llä', 'lta', 'ltä', 'lle', 'ksi', 'tta', 'ttä',
+];
+
+export function normalizeFinnishIngredient(raw: string): string {
+  let word = raw.trim().toLowerCase();
+  if (!word) return '';
+
+  if (IRREGULAR_FINNISH_FORMS[word]) {
+    return IRREGULAR_FINNISH_FORMS[word];
+  }
+
+  for (const suffix of CASE_SUFFIXES) {
+    if (word.length > suffix.length + 3 && word.endsWith(suffix)) {
+      word = word.slice(0, -suffix.length);
+      if (IRREGULAR_FINNISH_FORMS[word]) {
+        return IRREGULAR_FINNISH_FORMS[word];
+      }
+      break;
+    }
+  }
+
+  if (word.length > 5 && (word.endsWith('ta') || word.endsWith('tä'))) {
+    const stem = word.slice(0, -2);
+    if (IRREGULAR_FINNISH_FORMS[stem]) return IRREGULAR_FINNISH_FORMS[stem];
+    return stem;
+  }
+
+  if (word.length > 4 && (word.endsWith('a') || word.endsWith('ä'))) {
+    const withoutVowel = word.slice(0, -1);
+    if (IRREGULAR_FINNISH_FORMS[withoutVowel]) return IRREGULAR_FINNISH_FORMS[withoutVowel];
+    if (
+      withoutVowel.endsWith('i') ||
+      withoutVowel.endsWith('e') ||
+      withoutVowel.endsWith('o') ||
+      withoutVowel.endsWith('u')
+    ) {
+      return withoutVowel;
+    }
+  }
+
+  if (word.length > 4 && word.endsWith('n')) {
+    const withoutN = word.slice(0, -1);
+    if (IRREGULAR_FINNISH_FORMS[withoutN]) return IRREGULAR_FINNISH_FORMS[withoutN];
+    if (
+      withoutN.endsWith('i') ||
+      withoutN.endsWith('e') ||
+      withoutN.endsWith('o') ||
+      withoutN.endsWith('u') ||
+      withoutN.endsWith('a') ||
+      withoutN.endsWith('ä')
+    ) {
+      return withoutN;
+    }
+  }
+
+  return word;
+}
+
+function shuffleArray<T>(items: T[]): T[] {
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+function matchesAnyTerm(recipe: any, terms: string[]): boolean {
+  const tags: string[] =
+    Array.isArray(recipe?.all_ingredients) && recipe.all_ingredients.length > 0
+      ? recipe.all_ingredients
+      : Array.isArray(recipe?.hero_ingredients)
+      ? recipe.hero_ingredients
+      : [];
+
+  const normalizedTags = tags.map((t) => String(t).toLowerCase());
+  const titleLower = String(recipe?.title || '').toLowerCase();
+
+  return terms.some(
+    (term) =>
+      normalizedTags.some((tag) => tag.includes(term) || term.includes(tag)) ||
+      titleLower.includes(term)
+  );
+}
+
+export default function PantryScreen() {
+  const [pantryItems, setPantryItems] = useState<string[]>([]);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [recipes, setRecipes] = useState<any[]>([]);
+  const [loadingRecipes, setLoadingRecipes] = useState(false);
+  const [refreshNonce, setRefreshNonce] = useState(0);
+
+  const addIngredients = useCallback((rawItems: string[]) => {
+    setPantryItems((prev) => {
+      const normalized = rawItems
+        .flatMap((part) => part.split(','))
+        .map((item) => normalizeFinnishIngredient(item))
+        .filter((item) => item.length > 0 && item !== 'yleinen');
+      return Array.from(new Set([...prev, ...normalized]));
+    });
+  }, []);
+
+  const { triggerScan, scanning } = usePantryScanner((detectedTags) => {
+    addIngredients(detectedTags);
+  });
+
+  const handleAddSearchIngredient = useCallback(() => {
+    const normalized = normalizeFinnishIngredient(searchQuery);
+    if (!normalized) return;
+    addIngredients([normalized]);
+    setSearchQuery('');
+  }, [searchQuery, addIngredients]);
+
+  const handleRefreshRandomRecipes = useCallback(() => {
+    setPantryItems([]);
+    setSearchQuery('');
+    setRefreshNonce((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    async function fetchRecipes() {
+      setLoadingRecipes(true);
+      try {
+        if (pantryItems.length === 0) {
+          const { data, error } = await supabase
+            .from('recipes')
+            .select('*')
+            .not('all_ingredients', 'cs', '{"yleinen"}')
+            .limit(100);
+
+          if (error) throw error;
+          setRecipes(shuffleArray(data || []).slice(0, 15));
+          return;
+        }
+
+        const candidateTerms = Array.from(
+          new Set(pantryItems.map((item) => normalizeFinnishIngredient(item)).filter(Boolean))
+        );
+
+        const [{ data: overlapData, error: overlapError }, { data: poolData, error: poolError }] =
+          await Promise.all([
+            supabase
+              .from('recipes')
+              .select('*')
+              .overlaps('all_ingredients', candidateTerms)
+              .not('all_ingredients', 'cs', '{"yleinen"}'),
+            supabase
+              .from('recipes')
+              .select('*')
+              .not('all_ingredients', 'cs', '{"yleinen"}')
+              .limit(200),
+          ]);
+
+        if (overlapError) throw overlapError;
+        if (poolError) throw poolError;
+
+        const mergedByKey = new Map<string, any>();
+        for (const r of overlapData || []) {
+          mergedByKey.set(String(r.id || r.url || r.title), r);
+        }
+        for (const r of poolData || []) {
+          if (matchesAnyTerm(r, candidateTerms)) {
+            mergedByKey.set(String(r.id || r.url || r.title), r);
+          }
+        }
+
+        setRecipes(Array.from(mergedByKey.values()));
+      } catch (err) {
+        console.error('Error fetching recipes:', err);
+      } finally {
+        setLoadingRecipes(false);
+      }
+    }
+
+    fetchRecipes();
+  }, [pantryItems, refreshNonce]);
+
+  return (
+    <View style={styles.container}>
+      <View style={styles.header}>
+        <View>
+          <Text style={styles.title}>Keittiö AI 🍳</Text>
+          <Text style={styles.subtitle}>Nordic Pantry Recipe Feed</Text>
+        </View>
+        <View style={styles.headerActions}>
+          <TouchableOpacity
+            onPress={handleRefreshRandomRecipes}
+            disabled={loadingRecipes}
+            style={styles.iconButton}
+            accessibilityLabel="Arvo uudet reseptit"
+          >
+            <Ionicons name="refresh-outline" size={22} color={Colors.primary} />
+          </TouchableOpacity>
+          <TouchableOpacity
+            onPress={triggerScan}
+            disabled={scanning}
+            style={styles.iconButton}
+            accessibilityLabel="Skannaa tuote"
+          >
+            {scanning ? (
+              <ActivityIndicator size="small" color={Colors.matchGreen} />
+            ) : (
+              <Ionicons name="camera-outline" size={22} color={Colors.matchGreen} />
+            )}
+          </TouchableOpacity>
+        </View>
+      </View>
+
+      {/* Ingredient Search / Add Bar */}
+      <View style={styles.searchRow}>
+        <Ionicons name="search" size={18} color={Colors.textMuted} style={styles.searchIcon} />
+        <TextInput
+          style={styles.searchInput}
+          placeholder="Hae tai lisää raaka-aine (esim. sokeria, sipuli)..."
+          placeholderTextColor={Colors.textMuted}
+          value={searchQuery}
+          onChangeText={setSearchQuery}
+          onSubmitEditing={handleAddSearchIngredient}
+          returnKeyType="done"
+          autoCapitalize="none"
+          autoCorrect={false}
+        />
+        {searchQuery.length > 0 && (
+          <TouchableOpacity onPress={handleAddSearchIngredient} style={styles.addButton}>
+            <Ionicons name="add" size={20} color={Colors.textOnAccent} />
+          </TouchableOpacity>
+        )}
+      </View>
+
+      {/* Active Pantry Pills */}
+      <View style={styles.pantryContainer}>
+        {pantryItems.length === 0 ? (
+          <Text style={styles.emptyText}>
+            Satunnaisia reseptejä — paina päivitystä tai lisää raaka-aineita.
+          </Text>
+        ) : (
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.pillScroll}>
+            {pantryItems.map((item, index) => (
+              <View key={`${item}-${index}`} style={styles.pill}>
+                <Text style={styles.pillText}>{item}</Text>
+                <TouchableOpacity
+                  onPress={() => setPantryItems((prev) => prev.filter((_, i) => i !== index))}
+                >
+                  <Ionicons
+                    name="close"
+                    size={14}
+                    color={Colors.textSecondary}
+                    style={{ marginLeft: 4 }}
+                  />
+                </TouchableOpacity>
+              </View>
+            ))}
+          </ScrollView>
+        )}
+      </View>
+
+      <View style={styles.recipeHeaderRow}>
+        <Text style={styles.recipeHeader}>
+          {pantryItems.length === 0
+            ? `${String(recipes.length)} RANDOM RECIPES`
+            : `${String(recipes.length)} MATCHING RECIPES`}
+        </Text>
+        {pantryItems.length === 0 && (
+          <TouchableOpacity onPress={handleRefreshRandomRecipes} disabled={loadingRecipes}>
+            <Text style={styles.shuffleLink}>Arvo uudelleen</Text>
+          </TouchableOpacity>
+        )}
+      </View>
+
+      <ScrollView contentContainerStyle={styles.recipeList}>
+        {loadingRecipes ? (
+          <ActivityIndicator size="large" color={Colors.primary} style={{ marginTop: 20 }} />
+        ) : (
+          recipes.map((recipe) => (
+            <View key={recipe.id || recipe.url} style={styles.recipeCard}>
+              <Text style={styles.recipeTitle}>{recipe.title}</Text>
+              <Text style={styles.recipeIngredients} numberOfLines={2}>
+                Ingredients: {(recipe.all_ingredients || recipe.hero_ingredients || []).join(', ')}
+              </Text>
+            </View>
+          ))
+        )}
+      </ScrollView>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+    backgroundColor: Colors.background,
+    paddingTop: 60,
+    paddingHorizontal: 20,
+  },
+  header: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 16,
+  },
+  headerActions: { flexDirection: 'row', gap: 10 },
+  title: { fontSize: 22, fontWeight: 'bold', color: Colors.textPrimary },
+  subtitle: { fontSize: 13, color: Colors.textSecondary },
+  iconButton: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: Colors.surface,
+    justifyContent: 'center',
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: Colors.surfaceBorder,
+  },
+  searchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: Colors.surface,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: Colors.surfaceBorder,
+    paddingHorizontal: 12,
+    height: 46,
+    marginBottom: 14,
+  },
+  searchIcon: { marginRight: 8 },
+  searchInput: { flex: 1, color: Colors.textPrimary, fontSize: 14 },
+  addButton: {
+    backgroundColor: Colors.primary,
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginLeft: 8,
+  },
+  pantryContainer: { minHeight: 38, marginBottom: 18 },
+  emptyText: { color: Colors.textMuted, fontStyle: 'italic', fontSize: 13 },
+  pillScroll: { flexDirection: 'row' },
+  pill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: Colors.surface,
+    paddingVertical: 6,
+    paddingHorizontal: 12,
+    borderRadius: 16,
+    marginRight: 8,
+    borderWidth: 1,
+    borderColor: Colors.surfaceBorder,
+  },
+  pillText: { color: Colors.textPrimary, fontSize: 13, fontWeight: '500' },
+  recipeHeaderRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 10,
+  },
+  recipeHeader: {
+    color: Colors.textSecondary,
+    fontSize: 12,
+    fontWeight: 'bold',
+    letterSpacing: 1,
+  },
+  shuffleLink: { color: Colors.primaryPressed, fontSize: 12, fontWeight: '600' },
+  recipeList: { paddingBottom: 40 },
+  recipeCard: {
+    backgroundColor: Colors.surface,
+    padding: 16,
+    borderRadius: 12,
+    marginBottom: 12,
+    borderWidth: 1,
+    borderColor: Colors.surfaceBorder,
+  },
+  recipeTitle: {
+    color: Colors.textPrimary,
+    fontSize: 16,
+    fontWeight: '600',
+    marginBottom: 6,
+  },
+  recipeIngredients: { color: Colors.textSecondary, fontSize: 12 },
+});
